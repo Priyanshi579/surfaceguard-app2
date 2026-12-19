@@ -1,0 +1,135 @@
+name: Streamlit keep-alive
+
+on:
+  schedule:
+    # Every 8 hours (UTC), away from the start of the hour.
+    - cron: "17 */8 * * *"
+  workflow_dispatch:
+
+env:
+  # REQUIRED: Change this to your public Streamlit deployment URL.
+  APP_URL: "https://surfaceguard-app2-opt5jkrihgvuey7vy4r4tn.streamlit.app/"
+
+  # OPTIONAL: Exact visible text that appears only after the app is ready.
+  # For example: "Model ready". Leave empty for a generic UI check.
+  APP_READY_TEXT: ""
+
+permissions: {}
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Install browser automation
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Visit, wake and verify Streamlit
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import time
+          from datetime import datetime, timezone
+          from playwright.sync_api import sync_playwright
+
+          url = os.environ["APP_URL"].strip()
+          ready_text = os.environ.get("APP_READY_TEXT", "").strip()
+          summary = os.environ["GITHUB_STEP_SUMMARY"]
+
+          if not url.startswith("https://") or "your-app.streamlit.app" in url:
+              raise SystemExit("Set APP_URL to your public deployment first.")
+
+          def check(browser):
+              page = browser.new_page()
+              received = [False]
+
+              def on_socket(socket):
+                  if "/_stcore/stream" in socket.url:
+                      socket.on(
+                          "framereceived",
+                          lambda _: received.__setitem__(0, True),
+                      )
+
+              page.on("websocket", on_socket)
+              try:
+                  response = page.goto(
+                      url, wait_until="domcontentloaded", timeout=60_000
+                  )
+                  print("Initial HTTP status:", response.status if response else "unknown")
+                  deadline = time.monotonic() + 180
+                  wake_clicked = False
+                  ready_since = None
+
+                  while time.monotonic() < deadline:
+                      ready = False
+                      for frame in page.frames:
+                          wake = frame.get_by_role(
+                              "button",
+                              name=re.compile(r"Yes, get this app back up", re.I),
+                          ).first
+                          if not wake_clicked and wake.is_visible():
+                              print("App sleeping: requesting wake-up.")
+                              wake.click(timeout=10_000)
+                              wake_clicked = True
+                              continue
+
+                          app = frame.locator('[data-testid="stAppViewContainer"]').first
+                          element = frame.locator('[data-testid="stElementContainer"]:visible').first
+                          error = frame.locator('[data-testid="stException"]:visible').first
+
+                          if error.is_visible():
+                              raise RuntimeError("Streamlit displayed an application exception.")
+
+                          marker_ok = (
+                              not ready_text
+                              or frame.get_by_text(ready_text, exact=True).first.is_visible()
+                          )
+                          if received[0] and app.is_visible() and element.is_visible() and marker_ok:
+                              ready = True
+
+                      if ready:
+                          if ready_since is None:
+                              ready_since = time.monotonic()
+                          if time.monotonic() - ready_since >= 5:
+                              return wake_clicked
+                      else:
+                          ready_since = None
+
+                      page.wait_for_timeout(1000)
+
+                  raise RuntimeError(
+                      "Timed out waiting for a Streamlit session and rendered app content."
+                  )
+              finally:
+                  page.close()
+
+          last_error = None
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              for attempt in range(1, 3):
+                  print(f"Attempt {attempt}/2: {datetime.now(timezone.utc).isoformat()}")
+                  try:
+                      woken = check(browser)
+                      status = "Woken and verified" if woken else "Alive and verified"
+                      print(f"SUCCESS: {status}")
+                      with open(summary, "a", encoding="utf-8") as f:
+                          f.write(f"## {status}\n\n")
+                          f.write(f"Checked at {datetime.now(timezone.utc).isoformat()}\n")
+                      break
+                  except Exception as exc:
+                      last_error = exc
+                      print(f"Attempt failed: {exc}")
+                      if attempt == 1:
+                          time.sleep(10)
+              else:
+                  with open(summary, "a", encoding="utf-8") as f:
+                      f.write("## Streamlit health check failed\n")
+                  print("::error::Streamlit failed to load after two attempts.")
+                  raise SystemExit(f"Health check failed: {last_error}")
+              browser.close()
+          PY
